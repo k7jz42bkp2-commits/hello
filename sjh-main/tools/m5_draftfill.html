@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>반복입력 초안 도우미</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0;
+    --warn-bg: #fff4e5; --warn-fg: #8a4b00; --warn-line: #f0b45a; --panel: #f6f8fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #3d444d;
+      --warn-bg: #3b2300; --warn-fg: #ffd08a; --warn-line: #9e6a03; --panel: #151b23;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; line-height: 1.5; }
+  .warn { position: sticky; top: 0; z-index: 1; margin: 0; padding: 12px 16px;
+    background: var(--warn-bg); color: var(--warn-fg); border-bottom: 2px solid var(--warn-line);
+    font-weight: 700; text-align: center; }
+  main { max-width: 960px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.4rem; margin: 8px 0 16px; }
+  section { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; background: var(--panel); }
+  h2 { font-size: 1.1rem; margin: 0 0 12px; }
+  .muted { color: var(--muted); }
+  #loadCount { font-weight: 700; margin: 12px 0; min-height: 1.5em; }
+  #loadCount.notice { color: var(--warn-fg); }
+  .tableWrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; background: var(--bg); }
+  th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+  td { white-space: pre-wrap; word-break: break-word; }
+  button { font: inherit; padding: 6px 14px; margin-right: 8px; cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  #emptyCount { font-weight: 700; margin: 12px 0; min-height: 1.5em; }
+  td textarea { width: 100%; min-width: 16em; min-height: 4.5em; font: inherit; color: var(--fg);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px; resize: none; overflow: hidden; }
+</style>
+</head>
+<body>
+<p class="warn" id="warnBanner" role="alert">가상 자료만 사용, 실제 업무 자료 입력 금지</p>
+<main>
+  <h1>반복입력 초안 도우미</h1>
+
+  <section id="screen1" aria-labelledby="screen1Title">
+    <h2 id="screen1Title">① 불러오기</h2>
+    <label for="csvFile">CSV 파일 선택</label>
+    <input type="file" id="csvFile" accept=".csv,text/csv">
+    <p id="loadCount" aria-live="polite"></p>
+    <div class="tableWrap" id="sourceTable"></div>
+  </section>
+
+  <section id="screen2" aria-labelledby="screen2Title" hidden>
+    <h2 id="screen2Title">② 초안 검토·내려받기</h2>
+    <p class="muted">모든 카테고리·초안은 확정이 아닙니다. 초안 칸은 직접 고칠 수 있습니다.</p>
+    <button type="button" id="fillBtn" disabled>초안 채우기</button>
+    <button type="button" id="downloadBtn" disabled>CSV 내려받기</button>
+    <p id="emptyCount" aria-live="polite"></p>
+    <div class="tableWrap" id="draftTable"></div>
+  </section>
+</main>
+<script>
+"use strict";
+
+// 파일 바이트를 글자로 바꾼다. UTF-8로 먼저 읽고, 깨진 글자(�)가 나오면 EUC-KR로 다시 읽는다.
+function decodeCsvBytes(buffer) {
+  const utf8 = new TextDecoder("utf-8").decode(buffer);
+  if (!utf8.includes("�")) return { text: utf8, encoding: "UTF-8" };
+  const euckr = new TextDecoder("euc-kr").decode(buffer);
+  return { text: euckr, encoding: "EUC-KR" };
+}
+
+// CSV 글자를 행(칸 배열) 목록으로 나눈다.
+// 따옴표 안의 쉼표·줄바꿈은 한 칸으로 두고, 따옴표 두 개("")는 따옴표 하나로 읽는다.
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell); cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); rows.push(row);
+      row = []; cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length > 0) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+// 첫 행을 머리글로, 나머지를 항목으로 나눈다.
+// 칸이 하나뿐인 빈 줄은 항목으로 세지 않고, 내용 칸만 빈 행(예: "10,")은 항목으로 남긴다.
+function toItems(rows) {
+  const isBlankLine = r => r.length === 1 && r[0].trim() === "";
+  const kept = rows.filter(r => !isBlankLine(r));
+  const header = kept.length > 0 ? kept[0] : [];
+  return { header: header, items: kept.slice(1) };
+}
+
+// 불러온 결과에 맞는 화면 ① 안내 문구를 만든다. 항목이 0건이면 할 일을 함께 알린다.
+const NO_ITEMS_NOTICE = "머리글 아래에 항목이 없어요. 항목이 한 줄 이상 든 CSV 파일을 다시 선택해 주세요.";
+function loadMessage(itemCount) {
+  return itemCount === 0 ? NO_ITEMS_NOTICE : "총 " + itemCount + "건 불러옴";
+}
+
+// 머리글과 항목으로 원본 표를 만든다. 글자는 textContent로만 넣는다.
+function renderSourceTable(container, header, items) {
+  container.textContent = "";
+  const table = document.createElement("table");
+  const thead = table.createTHead();
+  const headRow = thead.insertRow();
+  header.forEach(name => {
+    const th = document.createElement("th");
+    th.textContent = name;
+    headRow.appendChild(th);
+  });
+  const tbody = table.createTBody();
+  items.forEach(item => {
+    const tr = tbody.insertRow();
+    header.forEach((_, col) => {
+      tr.insertCell().textContent = item[col] !== undefined ? item[col] : "";
+    });
+  });
+  container.appendChild(table);
+}
+
+// 카테고리 규칙 (PRD 3절, 가상 표본용). 위에서부터 차례로 보고 처음 맞는 규칙을 쓴다.
+// [가정] 두 규칙의 키워드가 함께 들면 표에서 먼저 나오는 규칙을 고른다.
+const RULES = [
+  { category: "일정 안내", keywords: ["일정", "변경", "연기"],
+    template: "{내용} 건은 일정 안내 대상입니다. 변경 일정을 회신합니다." },
+  { category: "서류 요청", keywords: ["서류", "제출", "증빙"],
+    template: "{내용} 건은 서류 보완 대상입니다. 필요 서류 목록을 안내합니다." },
+  { category: "보수 접수", keywords: ["하자", "수리", "고장"],
+    template: "{내용} 건은 보수 접수 대상입니다. 접수 후 방문 일정을 안내합니다." }
+];
+const UNCLASSIFIED = "미분류";
+const NEEDS_CHECK = "[확인필요]";
+const STATUS = "담당 검토 후 확정";
+
+// 내용 하나에 카테고리를 붙인다. 내용이 비었거나 어느 규칙에도 맞지 않으면 미분류.
+function classify(content) {
+  const text = (content || "").trim();
+  if (text === "") return null;
+  return RULES.find(rule => rule.keywords.some(k => text.includes(k))) || null;
+}
+
+// 내용 하나로 {카테고리, 초안, 상태}를 만든다. 미분류이거나 내용이 비면 초안은 [확인필요].
+function fillDraft(content) {
+  const rule = classify(content);
+  if (!rule) return { category: UNCLASSIFIED, draft: NEEDS_CHECK, status: STATUS };
+  // 함수로 넘겨 내용 속 $&·$' 같은 글자를 특수 패턴으로 읽지 않게 한다.
+  const text = content.trim();
+  return { category: rule.category, draft: rule.template.replace("{내용}", () => text), status: STATUS };
+}
+
+// 머리글에서 "내용" 칸의 위치를 찾는다. 없으면 마지막 칸을 내용으로 본다.
+function contentColumn(header) {
+  const i = header.findIndex(name => name.trim() === "내용");
+  return i >= 0 ? i : header.length - 1;
+}
+
+// 초안이 비어 있는(공백만 있는 것 포함) 행의 수를 센다.
+function countEmptyDrafts(results) {
+  return results.filter(r => r.draft.trim() === "").length;
+}
+
+// 빈 초안 건수 안내 문구. 빈 초안이 있으면 할 일을 함께 알린다.
+function emptyMessage(emptyCount) {
+  return emptyCount === 0
+    ? "빈 초안 0건"
+    : "빈 초안 " + emptyCount + "건 — 빈 칸을 채우면 CSV를 내려받을 수 있어요.";
+}
+
+// 초안 칸 높이를 내용에 맞춘다. 한 번 줄인 뒤 내용 높이만큼 늘려, 글을 지우면 다시 줄어든다.
+function fitHeight(area) {
+  area.style.height = "auto";
+  area.style.height = area.scrollHeight + 2 + "px";
+}
+
+// 화면 ②의 초안 표를 만든다. 초안 칸을 고치면 onEdit을 부른다.
+function renderDraftTable(container, contents, results, onEdit) {
+  container.textContent = "";
+  const table = document.createElement("table");
+  const headRow = table.createTHead().insertRow();
+  ["원본 내용", "카테고리", "초안", "상태"].forEach(name => {
+    const th = document.createElement("th");
+    th.textContent = name;
+    headRow.appendChild(th);
+  });
+  const tbody = table.createTBody();
+  results.forEach((result, i) => {
+    const tr = tbody.insertRow();
+    tr.insertCell().textContent = contents[i];
+    tr.insertCell().textContent = result.category;
+    const area = document.createElement("textarea");
+    area.value = result.draft;
+    area.setAttribute("aria-label", (i + 1) + "번째 행 초안");
+    area.addEventListener("input", () => { result.draft = area.value; fitHeight(area); onEdit(); });
+    tr.insertCell().appendChild(area);
+    tr.insertCell().textContent = result.status;
+  });
+  container.appendChild(table);
+  // 표가 화면에 붙은 뒤에야 내용 높이를 잴 수 있다.
+  container.querySelectorAll("textarea").forEach(fitHeight);
+}
+
+// 칸 하나를 CSV용으로 바꾼다. 쉼표·따옴표·줄바꿈이 있으면 따옴표로 감싸고 따옴표는 두 번 쓴다.
+function csvCell(value) {
+  const text = value === undefined || value === null ? "" : String(value);
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+// 결과 CSV 글자를 만든다: 원본 칸 + 카테고리 + 초안 + 상태. 엑셀용으로 BOM과 CRLF를 쓴다.
+function buildResultCsv(header, items, results) {
+  const lines = [header.concat(["카테고리", "초안", "상태"]).map(csvCell).join(",")];
+  items.forEach((item, i) => {
+    const original = header.map((_, col) => item[col] !== undefined ? item[col] : "");
+    const r = results[i];
+    lines.push(original.concat([r.category, r.draft, r.status]).map(csvCell).join(","));
+  });
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
+}
+
+// 글자를 파일로 내려받게 한다. 외부 전송 없이 브라우저 안에서만 만든다.
+function downloadText(fileName, text) {
+  const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// 화면 ①: 파일을 고르면 읽어서 건수와 원본 표를 보인다.
+// 화면 ②: [초안 채우기]를 누르면 행마다 카테고리·초안·상태를 채우고 빈 초안 건수를 보인다.
+if (typeof document !== "undefined") {
+  const fileInput = document.getElementById("csvFile");
+  const loadCount = document.getElementById("loadCount");
+  const sourceTable = document.getElementById("sourceTable");
+  const fillBtn = document.getElementById("fillBtn");
+  const downloadBtn = document.getElementById("downloadBtn");
+  const emptyCount = document.getElementById("emptyCount");
+  const draftTable = document.getElementById("draftTable");
+  const screen2 = document.getElementById("screen2");
+  const state = { header: [], items: [], results: [] };
+
+  // 빈 초안 건수를 보이고, 빈 초안이 1건이라도 있으면 [CSV 내려받기]를 잠근다.
+  function showEmptyCount() {
+    const n = countEmptyDrafts(state.results);
+    emptyCount.textContent = emptyMessage(n);
+    downloadBtn.disabled = n > 0;
+  }
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files[0];
+    loadCount.textContent = "";
+    loadCount.classList.remove("notice");
+    screen2.hidden = true;
+    sourceTable.textContent = "";
+    emptyCount.textContent = "";
+    draftTable.textContent = "";
+    state.header = []; state.items = []; state.results = [];
+    fillBtn.disabled = true;
+    downloadBtn.disabled = true;
+    if (!file) return;
+    const decoded = decodeCsvBytes(await file.arrayBuffer());
+    const parsed = toItems(parseCsv(decoded.text));
+    loadCount.textContent = loadMessage(parsed.items.length);
+    if (parsed.items.length === 0) {
+      // 머리글만 있는 파일: 안내만 보이고 화면 ②는 열지 않는다.
+      loadCount.classList.add("notice");
+      return;
+    }
+    renderSourceTable(sourceTable, parsed.header, parsed.items);
+    state.header = parsed.header;
+    state.items = parsed.items;
+    fillBtn.disabled = false;
+    screen2.hidden = false;
+  });
+
+  fillBtn.addEventListener("click", () => {
+    const col = contentColumn(state.header);
+    const contents = state.items.map(item => item[col] !== undefined ? item[col] : "");
+    state.results = contents.map(fillDraft);
+    renderDraftTable(draftTable, contents, state.results, showEmptyCount);
+    showEmptyCount();
+  });
+
+  // 창 너비가 바뀌면 줄바꿈이 달라지므로 초안 칸 높이를 다시 맞춘다.
+  window.addEventListener("resize", () => draftTable.querySelectorAll("textarea").forEach(fitHeight));
+
+  downloadBtn.addEventListener("click", () => {
+    downloadText("m5_draftfill_result.csv", buildResultCsv(state.header, state.items, state.results));
+  });
+}
+</script>
+</body>
+</html>
